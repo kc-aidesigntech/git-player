@@ -6,6 +6,7 @@
 
 #include <SPI.h>
 #include <SD.h>
+#include <cstring>
 #include <Adafruit_GFX.h>
 #include <Adafruit_GC9A01A.h>
 #include <AnimatedGIF.h>
@@ -25,6 +26,40 @@ AnimatedGIF gif;
 File gifFile;
 static uint16_t lineBuf[GC9A01A_TFTWIDTH];
 static char activeGifPath[64];
+
+// Layout: scale GIF canvas to fit inside 240x240, centered (letterbox).
+static int gifSrcW = 0;
+static int gifSrcH = 0;
+static int gifDrawW = 0;
+static int gifDrawH = 0;
+static int gifOffX = 0;
+static int gifOffY = 0;
+
+static void computeGifLayout(int srcW, int srcH) {
+  gifSrcW = srcW;
+  gifSrcH = srcH;
+
+  // Contain: largest uniform scale so both dimensions fit on screen.
+  float scaleW = (float)GC9A01A_TFTWIDTH / (float)srcW;
+  float scaleH = (float)GC9A01A_TFTHEIGHT / (float)srcH;
+  float scale = scaleW < scaleH ? scaleW : scaleH;
+
+  gifDrawW = (int)((float)srcW * scale);
+  gifDrawH = (int)((float)srcH * scale);
+  if (gifDrawW < 1) gifDrawW = 1;
+  if (gifDrawH < 1) gifDrawH = 1;
+
+  gifOffX = (GC9A01A_TFTWIDTH - gifDrawW) / 2;
+  gifOffY = (GC9A01A_TFTHEIGHT - gifDrawH) / 2;
+
+  Serial.printf("GIF canvas %dx%d -> %dx%d at (%d,%d) scale=%.3f\n", srcW, srcH,
+                gifDrawW, gifDrawH, gifOffX, gifOffY, scale);
+}
+
+static void busIdle() {
+  digitalWrite(TFT_CS, HIGH);
+  digitalWrite(SD_CS, HIGH);
+}
 
 static void displaySelfTest() {
   const uint16_t colors[] = {GC9A01A_RED, GC9A01A_GREEN, GC9A01A_BLUE, GC9A01A_WHITE};
@@ -60,6 +95,7 @@ static void GIFCloseFile(void *pHandle) {
 }
 
 static int32_t GIFReadFile(GIFFILE *pFile, uint8_t *pBuf, int32_t iLen) {
+  busIdle();  // release TFT before SD read on shared SPI
   File *f = static_cast<File *>(pFile->fHandle);
   if (!f) return 0;
   int32_t remain = pFile->iSize - pFile->iPos;
@@ -79,50 +115,63 @@ static int32_t GIFSeekFile(GIFFILE *pFile, int32_t iPosition) {
   return pFile->iPos;
 }
 
-static void GIFDraw(GIFDRAW *pDraw) {
-  int y = pDraw->iY + pDraw->y;
-  if (y < 0 || y >= GC9A01A_TFTHEIGHT) return;
+static void drawScaledRun(int destX, int destY, int destW, uint8_t *s, uint16_t *pal,
+                          int srcW, bool hasTransparency, uint8_t transparent) {
+  if (destY < 0 || destY >= GC9A01A_TFTHEIGHT || destW <= 0) return;
+  if (destX >= GC9A01A_TFTWIDTH) return;
+  if (destX + destW > GC9A01A_TFTWIDTH) destW = GC9A01A_TFTWIDTH - destX;
+  if (destW <= 0) return;
 
-  int x = pDraw->iX;
-  int w = pDraw->iWidth;
-  if (x >= GC9A01A_TFTWIDTH || w <= 0) return;
-
-  if (x < 0) {
-    w += x;
-    x = 0;
+  if (!hasTransparency) {
+    for (int j = 0; j < destW; j++) {
+      int si = (j * srcW) / destW;
+      lineBuf[j] = pal[s[si]];
+    }
+    tft.setAddrWindow(destX, destY, destW, 1);
+    tft.writePixels(lineBuf, destW, false, false);
+    return;
   }
-  if (x + w > GC9A01A_TFTWIDTH) w = GC9A01A_TFTWIDTH - x;
-  if (w <= 0) return;
+
+  int j = 0;
+  while (j < destW) {
+    while (j < destW) {
+      int si = (j * srcW) / destW;
+      if (s[si] != transparent) break;
+      j++;
+    }
+    int runStart = j;
+    while (j < destW) {
+      int si = (j * srcW) / destW;
+      if (s[si] == transparent) break;
+      lineBuf[j - runStart] = pal[s[si]];
+      j++;
+    }
+    int runLen = j - runStart;
+    if (runLen > 0) {
+      tft.setAddrWindow(destX + runStart, destY, runLen, 1);
+      tft.writePixels(lineBuf, runLen, false, false);
+    }
+  }
+}
+
+static void GIFDraw(GIFDRAW *pDraw) {
+  if (gifSrcW <= 0 || gifSrcH <= 0) return;
+
+  int srcY = pDraw->iY + pDraw->y;
+  int srcX = pDraw->iX;
+  int srcRunW = pDraw->iWidth;
+  if (srcRunW <= 0) return;
+
+  int destY = gifOffY + (srcY * gifDrawH) / gifSrcH;
+  int destX0 = gifOffX + (srcX * gifDrawW) / gifSrcW;
+  int destW = (srcRunW * gifDrawW) / gifSrcW;
+  if (destW < 1) destW = 1;
 
   uint8_t *s = pDraw->pPixels;
   uint16_t *pal = (uint16_t *)pDraw->pPalette;
 
-  if (pDraw->ucHasTransparency) {
-    const uint8_t transparent = pDraw->ucTransparent;
-    int i = 0;
-    while (i < w) {
-      while (i < w && s[i] == transparent) i++;
-      int start = i;
-      while (i < w && s[i] != transparent) {
-        lineBuf[i - start] = pal[s[i]];
-        i++;
-      }
-      int run = i - start;
-      if (run > 0) {
-        tft.setAddrWindow(x + start, y, run, 1);
-        tft.writePixels(lineBuf, run, false, false);
-      }
-    }
-  } else {
-    for (int i = 0; i < w; i++) lineBuf[i] = pal[s[i]];
-    tft.setAddrWindow(x, y, w, 1);
-    tft.writePixels(lineBuf, w, false, false);
-  }
-}
-
-static void busIdle() {
-  digitalWrite(TFT_CS, HIGH);
-  digitalWrite(SD_CS, HIGH);
+  drawScaledRun(destX0, destY, destW, s, pal, srcRunW, pDraw->ucHasTransparency,
+                pDraw->ucTransparent);
 }
 
 static bool mountSD() {
@@ -141,10 +190,8 @@ static bool endsWithGif(const char *name) {
   size_t n = strlen(name);
   if (n < 4) return false;
   const char *ext = name + n - 4;
-  return (ext[0] == '.' || ext[0] == '.') &&
-         (ext[1] == 'g' || ext[1] == 'G') &&
-         (ext[2] == 'i' || ext[2] == 'I') &&
-         (ext[3] == 'f' || ext[3] == 'F');
+  return (ext[0] == '.') && (ext[1] == 'g' || ext[1] == 'G') &&
+         (ext[2] == 'i' || ext[2] == 'I') && (ext[3] == 'f' || ext[3] == 'F');
 }
 
 static bool isMacJunk(const char *name) {
@@ -199,15 +246,28 @@ static bool playActiveGif() {
     return false;
   }
 
-  tft.fillScreen(GC9A01A_BLACK);
-  tft.startWrite();
-  while (gif.playFrame(true, nullptr)) {
-    // frame delay handled by playFrame(true, ...)
+  int cw = gif.getCanvasWidth();
+  int ch = gif.getCanvasHeight();
+  if (cw <= 0 || ch <= 0) {
+    Serial.printf("Bad canvas size %dx%d\n", cw, ch);
+    gif.close();
+    return false;
   }
-  tft.endWrite();
+  computeGifLayout(cw, ch);
+
+  tft.fillScreen(GC9A01A_BLACK);
+
+  // Do NOT wrap playFrame in startWrite/endWrite — SD reads happen mid-frame
+  // and both devices share one SPI bus.
+  int frames = 0;
+  while (gif.playFrame(true, nullptr)) {
+    frames++;
+  }
+  Serial.printf("Played %d frames\n", frames);
+
   gif.close();
   busIdle();
-  return true;
+  return frames > 0;
 }
 
 void setup() {
