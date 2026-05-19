@@ -1,9 +1,9 @@
 /*
  * QT Py ESP32-S3 + EYESPI BFF + GC9A01A round TFT
- * microSD on TFT PCB (FAT32). GIFs in /gifs/*.gif
  *
- * Loads the GIF into RAM once so playback does not read SD during
- * decode (shared SPI with the display was stopping after ~4 frames).
+ * Larry Bank AnimatedGIF (same library as the TFT_eSPI memory tutorials).
+ * GIF_SOURCE_SD:    FAT32 card in TFT slot, /gifs/your.gif
+ * GIF_SOURCE_FLASH: baked-in sample_gif.h (no SD; like image2cpp / flash examples)
  */
 
 #include <SPI.h>
@@ -12,6 +12,20 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_GC9A01A.h>
 #include <AnimatedGIF.h>
+#if defined(ESP32)
+#include <esp_heap_caps.h>
+#endif
+
+// 0 = microSD   1 = embedded header (see sample_gif.h + scripts/gif_to_header.sh)
+#ifndef GIF_SOURCE
+#define GIF_SOURCE 0
+#endif
+#define GIF_SOURCE_SD 0
+#define GIF_SOURCE_FLASH 1
+
+#if GIF_SOURCE == GIF_SOURCE_FLASH
+#include "sample_gif.h"
+#endif
 
 #define TFT_CS TX
 #define TFT_DC RX
@@ -26,8 +40,12 @@ static const size_t MAX_GIF_BYTES = 512 * 1024;
 
 Adafruit_GC9A01A tft(TFT_CS, TFT_DC, TFT_RST);
 AnimatedGIF gif;
-static uint16_t lineBuf[GC9A01A_TFTWIDTH];
 static char activeGifPath[64];
+
+// Full-screen compose buffer — fixes GIF disposal artifacts and SPI line tearing.
+static uint16_t *fb = nullptr;
+static const size_t FB_PIXELS =
+    (size_t)GC9A01A_TFTWIDTH * (size_t)GC9A01A_TFTHEIGHT;
 
 static uint8_t *gifData = nullptr;
 static size_t gifDataLen = 0;
@@ -81,6 +99,54 @@ static void splash(const char *msg, uint16_t color) {
   tft.print(msg);
 }
 
+static bool initFramebuffer() {
+  if (fb) return true;
+#if defined(ESP32)
+  fb = (uint16_t *)heap_caps_malloc(FB_PIXELS * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+#endif
+  if (!fb) fb = (uint16_t *)malloc(FB_PIXELS * sizeof(uint16_t));
+  if (!fb) {
+    Serial.println("Framebuffer alloc failed");
+    return false;
+  }
+  memset(fb, 0, FB_PIXELS * sizeof(uint16_t));
+  return true;
+}
+
+static void fbClear(uint16_t color) {
+  if (!fb) return;
+  for (size_t i = 0; i < FB_PIXELS; i++) fb[i] = color;
+}
+
+static void fbPutPixel(int x, int y, uint16_t color) {
+  if (!fb) return;
+  if (x < 0 || x >= GC9A01A_TFTWIDTH || y < 0 || y >= GC9A01A_TFTHEIGHT) return;
+  fb[y * GC9A01A_TFTWIDTH + x] = color;
+}
+
+static void fbClearFrameRect(GIFDRAW *pDraw, uint16_t bgColor) {
+  if (!fb) return;
+  int x0 = gifOffX + (pDraw->iX * gifDrawW) / gifSrcW;
+  int y0 = gifOffY + (pDraw->iY * gifDrawH) / gifSrcH;
+  int w = (pDraw->iWidth * gifDrawW) / gifSrcW;
+  int h = (pDraw->iHeight * gifDrawH) / gifSrcH;
+  if (w < 1) w = 1;
+  if (h < 1) h = 1;
+  for (int y = y0; y < y0 + h; y++) {
+    for (int x = x0; x < x0 + w; x++) {
+      fbPutPixel(x, y, bgColor);
+    }
+  }
+}
+
+static void flushFramebuffer() {
+  if (!fb) return;
+  tft.startWrite();
+  tft.setAddrWindow(0, 0, GC9A01A_TFTWIDTH, GC9A01A_TFTHEIGHT);
+  tft.writePixels(fb, FB_PIXELS, false, false);
+  tft.endWrite();
+}
+
 static void drawScaledRun(int destX, int destY, int destW, uint8_t *s, uint16_t *pal,
                           int srcW, bool hasTransparency, uint8_t transparent) {
   if (destY < 0 || destY >= GC9A01A_TFTHEIGHT || destW <= 0) return;
@@ -88,53 +154,43 @@ static void drawScaledRun(int destX, int destY, int destW, uint8_t *s, uint16_t 
   if (destX + destW > GC9A01A_TFTWIDTH) destW = GC9A01A_TFTWIDTH - destX;
   if (destW <= 0) return;
 
-  if (!hasTransparency) {
-    for (int j = 0; j < destW; j++) {
-      int si = (j * srcW) / destW;
-      lineBuf[j] = pal[s[si]];
-    }
-    tft.setAddrWindow(destX, destY, destW, 1);
-    tft.writePixels(lineBuf, destW, false, false);
-    return;
-  }
-
-  int j = 0;
-  while (j < destW) {
-    while (j < destW) {
-      int si = (j * srcW) / destW;
-      if (s[si] != transparent) break;
-      j++;
-    }
-    int runStart = j;
-    while (j < destW) {
-      int si = (j * srcW) / destW;
-      if (s[si] == transparent) break;
-      lineBuf[j - runStart] = pal[s[si]];
-      j++;
-    }
-    int runLen = j - runStart;
-    if (runLen > 0) {
-      tft.setAddrWindow(destX + runStart, destY, runLen, 1);
-      tft.writePixels(lineBuf, runLen, false, false);
-    }
+  for (int j = 0; j < destW; j++) {
+    int si = (j * srcW) / destW;
+    if (hasTransparency && s[si] == transparent) continue;
+    fbPutPixel(destX + j, destY, pal[s[si]]);
   }
 }
 
 static void GIFDraw(GIFDRAW *pDraw) {
-  if (gifSrcW <= 0 || gifSrcH <= 0) return;
+  if (gifSrcW <= 0 || gifSrcH <= 0 || !fb) return;
+
+  uint16_t *pal = (uint16_t *)pDraw->pPalette;
+
+  if (pDraw->y == 0) {
+    if (pDraw->ucDisposalMethod == 2) {
+      fbClearFrameRect(pDraw, pal[pDraw->ucBackground]);
+    }
+    if (pDraw->ucDisposalMethod == 2 || pDraw->ucDisposalMethod == 3) {
+      uint8_t *s = pDraw->pPixels;
+      for (int x = 0; x < pDraw->iWidth; x++) {
+        if (s[x] == pDraw->ucTransparent) s[x] = pDraw->ucBackground;
+      }
+      pDraw->ucHasTransparency = 0;
+    }
+  }
 
   int srcY = pDraw->iY + pDraw->y;
   int srcX = pDraw->iX;
   int srcRunW = pDraw->iWidth;
   if (srcRunW <= 0) return;
 
-  int destY = gifOffY + (srcY * gifDrawH) / gifSrcH;
-  int destX0 = gifOffX + (srcX * gifDrawW) / gifSrcW;
+  int destY = gifOffY + ((srcY * gifDrawH) + (gifSrcH / 2)) / gifSrcH;
+  int destX0 = gifOffX + ((srcX * gifDrawW) + (gifSrcW / 2)) / gifSrcW;
   int destW = (srcRunW * gifDrawW) / gifSrcW;
   if (destW < 1) destW = 1;
 
-  drawScaledRun(destX0, destY, destW, pDraw->pPixels, (uint16_t *)pDraw->pPalette,
-                srcRunW, pDraw->ucHasTransparency, pDraw->ucTransparent);
+  drawScaledRun(destX0, destY, destW, pDraw->pPixels, pal, srcRunW,
+                pDraw->ucHasTransparency, pDraw->ucTransparent);
 }
 
 static bool mountSD() {
@@ -256,8 +312,14 @@ static bool openGifDecoder() {
 
   if (gifDecoderReady) gif.close();
 
-  if (!gif.open(gifData, (int)gifDataLen, GIFDraw)) {
-    Serial.println("gif.open(RAM) failed");
+  bool opened = false;
+#if GIF_SOURCE == GIF_SOURCE_FLASH
+  opened = gif.openFLASH(gifData, (int)gifDataLen, GIFDraw);
+#else
+  opened = gif.open(gifData, (int)gifDataLen, GIFDraw);
+#endif
+  if (!opened) {
+    Serial.println("gif.open failed");
     return false;
   }
 
@@ -275,9 +337,10 @@ static bool openGifDecoder() {
 }
 
 static int playOnePass() {
-  tft.fillScreen(GC9A01A_BLACK);
+  fbClear(GC9A01A_BLACK);
   int frames = 0;
   while (gif.playFrame(true, nullptr)) {
+    flushFramebuffer();
     frames++;
   }
   return frames;
@@ -300,13 +363,6 @@ void setup() {
 
   delay(150);
 
-  if (!mountSD()) {
-    tft.begin(TFT_SPI_HZ);
-    tft.setRotation(0);
-    splash("SD?", GC9A01A_RED);
-    while (!mountSD()) delay(1500);
-  }
-
   tft.begin(TFT_SPI_HZ);
   tft.setRotation(0);
 
@@ -314,20 +370,42 @@ void setup() {
   displaySelfTest();
 #endif
 
+  if (!initFramebuffer()) {
+    splash("No RAM", GC9A01A_MAGENTA);
+    return;
+  }
+
   gif.begin(LITTLE_ENDIAN_PIXELS);
 
+#if GIF_SOURCE == GIF_SOURCE_FLASH
+  gifData = (uint8_t *)sample_gif;
+  gifDataLen = sample_gif_len;
+  Serial.printf("Using embedded GIF (%u bytes, ~5 frames in bundled sample)\n",
+                (unsigned)gifDataLen);
+#else
+  if (!mountSD()) {
+    splash("SD?", GC9A01A_RED);
+    while (!mountSD()) delay(1500);
+  }
   if (!findGifOnCard(activeGifPath, sizeof(activeGifPath))) {
     splash("No GIF", GC9A01A_YELLOW);
     Serial.println("Put a .gif in /gifs/ on the FAT32 card");
     return;
   }
+  if (!loadGifIntoRam(activeGifPath)) {
+    splash("Bad GIF", GC9A01A_MAGENTA);
+    return;
+  }
+  Serial.printf("Using SD: %s\n", activeGifPath);
+#endif
 
-  if (!loadGifIntoRam(activeGifPath) || !openGifDecoder()) {
+  if (!openGifDecoder()) {
     splash("Bad GIF", GC9A01A_MAGENTA);
     return;
   }
 
-  Serial.printf("Using %s (loop count meta=%d)\n", activeGifPath, gif.getLoopCount());
+  Serial.printf("Canvas %dx%d, loop meta=%d — use a longer 240x240 GIF for a real animation\n",
+                gif.getCanvasWidth(), gif.getCanvasHeight(), gif.getLoopCount());
 }
 
 void loop() {

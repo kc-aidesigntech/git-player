@@ -15,14 +15,30 @@ SPI goes through the ribbon. The sketch still uses the pin names `TX` and `RX` f
 
 Board: **Adafruit QT Py ESP32-S3** (4MB flash / 2MB PSRAM).
 
-## Gift setup
+## Two ways to supply the GIF (like Larry Bank / TFT_eSPI tutorials)
 
-The **microSD slot is on the round TFT PCB** (back of the 1.28" display), not on the QT Py. The ribbon carries SPI to that reader.
+### A) microSD (default — `GIF_SOURCE` 0)
+
+The **microSD slot is on the round TFT PCB** (back of the 1.28" display), not on the QT Py.
 
 1. Format the card as **FAT32**.
 2. Create folder `gifs` on the card.
-3. Copy [`assets/sample.gif`](../assets/sample.gif) to `gifs/sample.gif` on the SD card.
+3. Copy a GIF to `gifs/your.gif` (resize to **240×240** first — see below).
 4. Insert the card in the **TFT module** slot until it clicks.
+
+### B) Embedded in flash (no SD — `GIF_SOURCE` 1)
+
+Same idea as the **TFT_eSPI memory** / **image2cpp** tutorials:
+
+1. Resize your GIF to **240×240** (e.g. ezgif.com).
+2. Convert to a `.h` file:
+   ```bash
+   chmod +x scripts/gif_to_header.sh
+   ./scripts/gif_to_header.sh my.gif ex-arduino-sketch/qtpy_s3_gc9a01a_gif/my_gif.h my_gif
+   ```
+3. In the sketch, set `#define GIF_SOURCE 1` and `#include "my_gif.h"`, point `sample_gif` symbols at yours.
+
+Bundled `sample_gif.h` is only **~5 frames** — fine for a test, too short for a gift loop.
 4. Open `qtpy_s3_gc9a01a_gif/qtpy_s3_gc9a01a_gif.ino`, upload, power cycle.
 
 On boot you should see a brief green **GIF** splash, then the animation loops.
