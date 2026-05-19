@@ -1,7 +1,9 @@
 /*
- * QT Py ESP32-S3 + EYESPI BFF + GC9A01A round TFT (ribbon / FPC cable)
+ * QT Py ESP32-S3 + EYESPI BFF + GC9A01A round TFT
+ * microSD on TFT PCB (FAT32). GIFs in /gifs/*.gif
  *
- * microSD slot is on the 1.28" TFT PCB (FAT32, e.g. /gifs/sample.gif).
+ * Loads the GIF into RAM once so playback does not read SD during
+ * decode (shared SPI with the display was stopping after ~4 frames).
  */
 
 #include <SPI.h>
@@ -18,16 +20,19 @@
 
 static const uint32_t TFT_SPI_HZ = 8000000;
 static const uint32_t SD_SPI_HZ = 4000000;
+static const size_t MAX_GIF_BYTES = 512 * 1024;
 
 #define BOOT_COLOR_TEST true
 
 Adafruit_GC9A01A tft(TFT_CS, TFT_DC, TFT_RST);
 AnimatedGIF gif;
-File gifFile;
 static uint16_t lineBuf[GC9A01A_TFTWIDTH];
 static char activeGifPath[64];
 
-// Layout: scale GIF canvas to fit inside 240x240, centered (letterbox).
+static uint8_t *gifData = nullptr;
+static size_t gifDataLen = 0;
+static bool gifDecoderReady = false;
+
 static int gifSrcW = 0;
 static int gifSrcH = 0;
 static int gifDrawW = 0;
@@ -35,11 +40,15 @@ static int gifDrawH = 0;
 static int gifOffX = 0;
 static int gifOffY = 0;
 
+static void busIdle() {
+  digitalWrite(TFT_CS, HIGH);
+  digitalWrite(SD_CS, HIGH);
+}
+
 static void computeGifLayout(int srcW, int srcH) {
   gifSrcW = srcW;
   gifSrcH = srcH;
 
-  // Contain: largest uniform scale so both dimensions fit on screen.
   float scaleW = (float)GC9A01A_TFTWIDTH / (float)srcW;
   float scaleH = (float)GC9A01A_TFTHEIGHT / (float)srcH;
   float scale = scaleW < scaleH ? scaleW : scaleH;
@@ -56,11 +65,6 @@ static void computeGifLayout(int srcW, int srcH) {
                 gifDrawW, gifDrawH, gifOffX, gifOffY, scale);
 }
 
-static void busIdle() {
-  digitalWrite(TFT_CS, HIGH);
-  digitalWrite(SD_CS, HIGH);
-}
-
 static void displaySelfTest() {
   const uint16_t colors[] = {GC9A01A_RED, GC9A01A_GREEN, GC9A01A_BLUE, GC9A01A_WHITE};
   for (uint16_t c : colors) {
@@ -75,44 +79,6 @@ static void splash(const char *msg, uint16_t color) {
   tft.setTextSize(2);
   tft.setCursor(12, 108);
   tft.print(msg);
-}
-
-static void *GIFOpenFile(const char *fname, int32_t *pSize) {
-  busIdle();
-  gifFile = SD.open(fname);
-  if (!gifFile) {
-    Serial.printf("SD.open failed: %s\n", fname);
-    return nullptr;
-  }
-  *pSize = (int32_t)gifFile.size();
-  Serial.printf("Opened %s (%ld bytes)\n", fname, (long)*pSize);
-  return (void *)&gifFile;
-}
-
-static void GIFCloseFile(void *pHandle) {
-  File *f = static_cast<File *>(pHandle);
-  if (f) f->close();
-}
-
-static int32_t GIFReadFile(GIFFILE *pFile, uint8_t *pBuf, int32_t iLen) {
-  busIdle();  // release TFT before SD read on shared SPI
-  File *f = static_cast<File *>(pFile->fHandle);
-  if (!f) return 0;
-  int32_t remain = pFile->iSize - pFile->iPos;
-  if (remain <= 0) return 0;
-  if (iLen > remain) iLen = remain;
-  int32_t n = (int32_t)f->read(pBuf, iLen);
-  if (n < 0) n = 0;
-  pFile->iPos += n;
-  return n;
-}
-
-static int32_t GIFSeekFile(GIFFILE *pFile, int32_t iPosition) {
-  File *f = static_cast<File *>(pFile->fHandle);
-  if (!f) return pFile->iPos;
-  if (!f->seek(iPosition)) return pFile->iPos;
-  pFile->iPos = (int32_t)f->position();
-  return pFile->iPos;
 }
 
 static void drawScaledRun(int destX, int destY, int destW, uint8_t *s, uint16_t *pal,
@@ -167,11 +133,8 @@ static void GIFDraw(GIFDRAW *pDraw) {
   int destW = (srcRunW * gifDrawW) / gifSrcW;
   if (destW < 1) destW = 1;
 
-  uint8_t *s = pDraw->pPixels;
-  uint16_t *pal = (uint16_t *)pDraw->pPalette;
-
-  drawScaledRun(destX0, destY, destW, s, pal, srcRunW, pDraw->ucHasTransparency,
-                pDraw->ucTransparent);
+  drawScaledRun(destX0, destY, destW, pDraw->pPixels, (uint16_t *)pDraw->pPalette,
+                srcRunW, pDraw->ucHasTransparency, pDraw->ucTransparent);
 }
 
 static bool mountSD() {
@@ -225,8 +188,7 @@ static bool scanDirForGif(const char *dirPath, char *out, size_t outLen) {
 }
 
 static bool findGifOnCard(char *out, size_t outLen) {
-  static const char *candidates[] = {"/gifs/sample.gif", "/sample.gif",
-                                     "/gifs/SAMPLE.GIF"};
+  static const char *candidates[] = {"/gifs/sample.gif", "/sample.gif"};
   for (const char *p : candidates) {
     if (SD.exists(p)) {
       strncpy(out, p, outLen - 1);
@@ -239,35 +201,86 @@ static bool findGifOnCard(char *out, size_t outLen) {
   return false;
 }
 
-static bool playActiveGif() {
-  if (!gif.open(activeGifPath, GIFOpenFile, GIFCloseFile, GIFReadFile, GIFSeekFile,
-               GIFDraw)) {
-    Serial.printf("gif.open failed: %s\n", activeGifPath);
+static void freeGifRam() {
+  if (gifData) {
+    free(gifData);
+    gifData = nullptr;
+  }
+  gifDataLen = 0;
+  if (gifDecoderReady) {
+    gif.close();
+    gifDecoderReady = false;
+  }
+}
+
+static bool loadGifIntoRam(const char *path) {
+  freeGifRam();
+  busIdle();
+
+  File f = SD.open(path);
+  if (!f) {
+    Serial.printf("SD.open failed: %s\n", path);
+    return false;
+  }
+
+  gifDataLen = f.size();
+  if (gifDataLen == 0 || gifDataLen > MAX_GIF_BYTES) {
+    Serial.printf("GIF size bad: %u\n", (unsigned)gifDataLen);
+    f.close();
+    return false;
+  }
+
+  gifData = (uint8_t *)malloc(gifDataLen);
+  if (!gifData) {
+    Serial.println("malloc failed for GIF");
+    f.close();
+    return false;
+  }
+
+  size_t got = f.read(gifData, gifDataLen);
+  f.close();
+  busIdle();
+
+  if (got != gifDataLen) {
+    Serial.printf("Short read %u / %u\n", (unsigned)got, (unsigned)gifDataLen);
+    freeGifRam();
+    return false;
+  }
+
+  Serial.printf("Loaded %s into RAM (%u bytes)\n", path, (unsigned)gifDataLen);
+  return true;
+}
+
+static bool openGifDecoder() {
+  if (!gifData || gifDataLen == 0) return false;
+
+  if (gifDecoderReady) gif.close();
+
+  if (!gif.open(gifData, (int)gifDataLen, GIFDraw)) {
+    Serial.println("gif.open(RAM) failed");
     return false;
   }
 
   int cw = gif.getCanvasWidth();
   int ch = gif.getCanvasHeight();
   if (cw <= 0 || ch <= 0) {
-    Serial.printf("Bad canvas size %dx%d\n", cw, ch);
+    Serial.printf("Bad canvas %dx%d\n", cw, ch);
     gif.close();
     return false;
   }
+
   computeGifLayout(cw, ch);
+  gifDecoderReady = true;
+  return true;
+}
 
+static int playOnePass() {
   tft.fillScreen(GC9A01A_BLACK);
-
-  // Do NOT wrap playFrame in startWrite/endWrite — SD reads happen mid-frame
-  // and both devices share one SPI bus.
   int frames = 0;
   while (gif.playFrame(true, nullptr)) {
     frames++;
   }
-  Serial.printf("Played %d frames\n", frames);
-
-  gif.close();
-  busIdle();
-  return frames > 0;
+  return frames;
 }
 
 void setup() {
@@ -287,7 +300,6 @@ void setup() {
 
   delay(150);
 
-  // SD before display — avoids SPI.end() breaking the TFT after mount.
   if (!mountSD()) {
     tft.begin(TFT_SPI_HZ);
     tft.setRotation(0);
@@ -307,23 +319,26 @@ void setup() {
   if (!findGifOnCard(activeGifPath, sizeof(activeGifPath))) {
     splash("No GIF", GC9A01A_YELLOW);
     Serial.println("Put a .gif in /gifs/ on the FAT32 card");
-  } else {
-    Serial.printf("Using %s\n", activeGifPath);
+    return;
   }
+
+  if (!loadGifIntoRam(activeGifPath) || !openGifDecoder()) {
+    splash("Bad GIF", GC9A01A_MAGENTA);
+    return;
+  }
+
+  Serial.printf("Using %s (loop count meta=%d)\n", activeGifPath, gif.getLoopCount());
 }
 
 void loop() {
-  if (activeGifPath[0] == '\0') {
-    if (!findGifOnCard(activeGifPath, sizeof(activeGifPath))) {
-      splash("No GIF", GC9A01A_YELLOW);
-      delay(2000);
-      return;
-    }
+  if (!gifDecoderReady) {
+    splash("No GIF", GC9A01A_YELLOW);
+    delay(2000);
+    return;
   }
 
-  if (!playActiveGif()) {
-    splash("Bad GIF", GC9A01A_MAGENTA);
-    delay(2000);
-    activeGifPath[0] = '\0';
-  }
+  int frames = playOnePass();
+  Serial.printf("Played %d frames\n", frames);
+
+  gif.reset();
 }
