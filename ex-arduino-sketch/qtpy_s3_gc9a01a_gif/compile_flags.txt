@@ -1,0 +1,17 @@
+-xc++
+-std=gnu++20
+-DARDUINO=10819
+-DESP32
+-DARDUINO_ARCH_ESP32
+-DARDUINO_ADAFRUIT_QTPY_ESP32S3
+-DBOARD_HAS_PSRAM
+-I.
+-I/Users/kc_ai-designtech/Library/Arduino15/packages/esp32/hardware/esp32/3.3.8/cores/esp32
+-I/Users/kc_ai-designtech/Library/Arduino15/packages/esp32/hardware/esp32/3.3.8/variants/adafruit_qtpy_esp32s3_n4r2
+-I/Users/kc_ai-designtech/Library/Arduino15/packages/esp32/hardware/esp32/3.3.8/libraries/SPI/src
+-I/Users/kc_ai-designtech/Library/Arduino15/packages/esp32/hardware/esp32/3.3.8/libraries/SD/src
+-I/Users/kc_ai-designtech/Library/Arduino15/packages/esp32/hardware/esp32/3.3.8/libraries/FS/src
+-I/Users/kc_ai-designtech/Documents/Arduino/libraries/Adafruit_GFX_Library
+-I/Users/kc_ai-designtech/Documents/Arduino/libraries/Adafruit_BusIO
+-I/Users/kc_ai-designtech/Documents/Arduino/libraries/Adafruit_GC9A01A
+-I/Users/kc_ai-designtech/Documents/Arduino/libraries/AnimatedGIF/src

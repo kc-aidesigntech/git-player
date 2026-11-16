@@ -15,6 +15,21 @@ SPI goes through the ribbon. The sketch still uses the pin names `TX` and `RX` f
 
 Board: **Adafruit QT Py ESP32-S3** (4MB flash / 2MB PSRAM).
 
+## Buttons (SD mode)
+
+Active-low push buttons to ground (internal pull-ups):
+
+| Pin | Action |
+|-----|--------|
+| **A0** | Previous GIF |
+| **A1** | Next GIF |
+
+Put multiple `.gif` files in `gifs/` on the SD card. The player builds a **naturally sorted** playlist at boot (e.g. `2` before `10`; up to 96 files) and wraps around at either end. Press once per step (debounced); holding does not auto-repeat.
+
+GIFs are loaded into **PSRAM** (max ~1.5 MB each). Larger files are skipped with a Serial log. Prefer **240×240** GIFs for best quality/speed.
+
+On the EYESPI BFF, A0/A1 also map to optional IRQ / Touch CS jumpers — leave or cut those jumpers if they conflict with your buttons.
+
 ## Two ways to supply the GIF (like Larry Bank / TFT_eSPI tutorials)
 
 ### A) microSD (default — `GIF_SOURCE` 0)
@@ -23,8 +38,12 @@ The **microSD slot is on the round TFT PCB** (back of the 1.28" display), not on
 
 1. Format the card as **FAT32**.
 2. Create folder `gifs` on the card.
-3. Copy a GIF to `gifs/your.gif` (resize to **240×240** first — see below).
-4. Insert the card in the **TFT module** slot until it clicks.
+3. Copy one or more **real** GIFs into `gifs/` (resize to **240×240** first — see below).
+   Files must be actual GIF data (`GIF89a`), not WebP/PNG renamed to `.gif`.
+4. **Eject** the card from the Mac (Finder → Eject), then insert it in the **TFT** slot.
+5. Open `qtpy_s3_gc9a01a_gif/qtpy_s3_gc9a01a_gif.ino`, upload, power cycle.
+
+On boot you get the color self-test, then the first playlist GIF loops. Use **A0** / **A1** to change tracks.
 
 ### B) Embedded in flash (no SD — `GIF_SOURCE` 1)
 
@@ -38,18 +57,15 @@ Same idea as the **TFT_eSPI memory** / **image2cpp** tutorials:
    ```
 3. In the sketch, set `#define GIF_SOURCE 1` and `#include "my_gif.h"`, point `sample_gif` symbols at yours.
 
-Bundled `sample_gif.h` is only **~5 frames** — fine for a test, too short for a gift loop.
-4. Open `qtpy_s3_gc9a01a_gif/qtpy_s3_gc9a01a_gif.ino`, upload, power cycle.
-
-On boot you should see a brief green **GIF** splash, then the animation loops.
+Bundled `sample_gif.h` is only **~5 frames** — fine for a test, too short for a gift loop. Buttons do nothing in flash mode (single GIF).
 
 ## If something’s wrong
 
 | Screen | Meaning |
 |--------|---------|
 | **SD?** (red) | SD card not mounting — reseat card, check FAT32 |
-| **No GIF** (yellow) | SD OK but no file at `/gifs/sample.gif` or `/sample.gif` |
-| Black / garbage | Try lowering `TFT_SPI_HZ` in the sketch (e.g. `20000000`) |
+| **No GIF** (yellow) | SD OK but no `.gif` in `/gifs/` (or card root) |
+| Black / garbage | Try lowering `TFT_SPI_HZ` in the sketch |
 | Serial shows `SD.begin failed` at every speed | Upload `sd_card_test/sd_card_test.ino` to isolate SD. Display can work without MISO; SD cannot. See [Adafruit 6178 pinouts](https://learn.adafruit.com/adafruit-1-28-240x240-round-tft-lcd/pinouts). |
 
 ## Different wiring?

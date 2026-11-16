@@ -495,33 +495,260 @@ static bool openGifDecoder() {
   return true;
 }
 
-static bool loadPlaylistIndex(size_t index) {
-  if (playlistCount == 0) return false;
-  playlistIndex = index % playlistCount;
-  setActiveFromPlaylist();
-  if (!loadGifIntoRam(activeGifPath)) return false;
-  return openGifDecoder();
+static int wrapIndex(int i) {
+  const int n = (int)playlistCount;
+  return ((i % n) + n) % n;
 }
 
-static bool advancePlaylist(int delta) {
-  if (playlistCount == 0) return false;
-  const size_t start = playlistIndex;
+static GifSlot *findSlot(int index) {
+  for (GifSlot &s : slots) {
+    if (s.index == index) return &s;
+  }
+  return nullptr;
+}
 
-  // Try every playlist entry in the button direction; skip unloadable files.
-  for (size_t attempt = 0; attempt < playlistCount; attempt++) {
-    int next = (int)playlistIndex + delta;
-    while (next < 0) next += (int)playlistCount;
-    next %= (int)playlistCount;
+static bool slotReady(const GifSlot *s) {
+  return s && s->data && s->loaded == s->len;
+}
 
-    Serial.printf("Switch GIF %d -> %d (%s)\n", (int)playlistIndex, next, playlist[next]);
-    if (loadPlaylistIndex((size_t)next)) return true;
+static void stopLoading() {
+  if (!loadingSlot) return;
+  loadingFile.close();
+  loadingSlot = nullptr;
+  busIdle();
+}
 
-    Serial.printf("Skip unloadable [%d]\n", next);
-    playlistIndex = (size_t)next;  // continue from failed slot
+static void releaseSlot(GifSlot *s) {
+  if (s == loadingSlot) stopLoading();
+  if (s->data) free(s->data);
+  *s = GifSlot();
+}
+
+// Gives the RAM back but keeps the slot, so the entry is not retried every frame.
+static void markSlotFailed(GifSlot *s) {
+  if (s == loadingSlot) stopLoading();
+  if (s->data) free(s->data);
+  s->data = nullptr;
+  s->loaded = 0;
+  s->failed = true;
+}
+
+static bool inCacheWindow(int index) {
+  const int cur = (int)playlistIndex;
+  return index == cur || index == wrapIndex(cur - 1) || index == wrapIndex(cur + 1);
+}
+
+static void evictOutsideWindow() {
+  for (GifSlot &s : slots) {
+    if (s.index >= 0 && !inCacheWindow(s.index)) releaseSlot(&s);
+  }
+}
+
+static GifSlot *claimSlot(int index) {
+  GifSlot *s = findSlot(-1);
+  if (s) s->index = index;
+  return s;
+}
+
+// Opens the slot's file for chunked reads; the caller still has to supply data.
+static bool openSlotFile(GifSlot *s) {
+  busIdle();
+  loadingFile = SD.open(playlist[s->index]);
+  if (!loadingFile) {
+    Serial.printf("SD.open failed: %s\n", playlist[s->index]);
+    return false;
+  }
+  s->len = loadingFile.size();
+  s->loaded = 0;
+  if (s->len == 0 || s->len > MAX_GIF_BYTES) {
+    Serial.printf("GIF size bad: %u (max %u)\n", (unsigned)s->len, (unsigned)MAX_GIF_BYTES);
+    loadingFile.close();
+    return false;
+  }
+  loadingSlot = s;
+  return true;
+}
+
+// Reads the next chunk of the in-flight file. False means the load failed.
+static bool loadChunk() {
+  GifSlot *s = loadingSlot;
+  size_t want = s->len - s->loaded;
+  if (want > LOAD_CHUNK_BYTES) want = LOAD_CHUNK_BYTES;
+
+  size_t got = loadingFile.read(s->data + s->loaded, want);
+  busIdle();
+  if (got != want) {
+    Serial.printf("Short read on [%d] at %u / %u\n", s->index, (unsigned)(s->loaded + got),
+                  (unsigned)s->len);
+    markSlotFailed(s);
+    return false;
   }
 
-  Serial.println("No other playable GIF — restoring previous");
-  return loadPlaylistIndex(start);
+  s->loaded += got;
+  if (s->loaded == s->len) {
+    stopLoading();
+    Serial.printf("In RAM: [%d] %s (%u KB)\n", s->index, playlist[s->index],
+                  (unsigned)(s->len / 1024));
+  }
+  return true;
+}
+
+// One bounded piece of background caching. Returns true if it used the SD bus.
+static bool preloadStep() {
+  if (playlistCount < 2) return false;
+
+  if (loadingSlot) {
+    const unsigned long t0 = millis();
+    loadChunk();
+    lastChunkMs = millis() - t0;
+    return true;
+  }
+
+  const int ahead = wrapIndex((int)playlistIndex + travelDir);
+  const int behind = wrapIndex((int)playlistIndex - travelDir);
+  const int order[2] = {ahead, behind};
+  const int candidates = (ahead == behind) ? 1 : 2;
+
+  for (int k = 0; k < candidates; k++) {
+    if (findSlot(order[k])) continue;  // cached already, or known not to fit
+
+    GifSlot *s = claimSlot(order[k]);
+    if (!s) return false;
+    if (!openSlotFile(s)) {
+      markSlotFailed(s);
+      return true;
+    }
+
+    // Preloads use PSRAM only, so caching can never starve the internal heap.
+    s->data = allocPsram(s->len);
+    if (!s->data && k == 0) {
+      // Not enough room for both neighbours: the one ahead is the likelier next
+      // press, so it takes the space of the one behind.
+      GifSlot *other = findSlot(behind);
+      if (other && other->data) {
+        releaseSlot(other);
+        s->data = allocPsram(s->len);
+      }
+    }
+    if (!s->data) {
+      Serial.printf("No room to cache [%d] (%u KB); it will load on demand\n", s->index,
+                    (unsigned)(s->len / 1024));
+      markSlotFailed(s);
+    }
+    return true;
+  }
+  return false;
+}
+
+// Blocks until playlist[index] is fully in RAM, reading in chunks so the buttons
+// stay live. Returns LOAD_OK, LOAD_FAILED, or a button delta if the user moved on.
+static int loadVisibleGif(int index) {
+  GifSlot *s = findSlot(index);
+  if (slotReady(s)) return LOAD_OK;
+
+  // Only one read runs at a time: an unfinished preload of another GIF is dropped.
+  if (loadingSlot && loadingSlot != s) releaseSlot(loadingSlot);
+  // A slot that failed as a preload gets a fresh try, now that eviction is allowed.
+  if (s && s != loadingSlot) {
+    releaseSlot(s);
+    s = nullptr;
+  }
+
+  if (!s) {
+    s = claimSlot(index);
+    if (!s) return LOAD_FAILED;
+    if (!openSlotFile(s)) {
+      markSlotFailed(s);
+      return LOAD_FAILED;
+    }
+    // The GIF on screen outranks its neighbours: evict them until it fits, and
+    // fall back to the internal heap as a last resort.
+    s->data = allocPsram(s->len);
+    for (GifSlot &other : slots) {
+      if (s->data) break;
+      if (&other == s || !other.data) continue;
+      releaseSlot(&other);
+      s->data = allocPsram(s->len);
+    }
+    if (!s->data) s->data = (uint8_t *)malloc(s->len);
+    if (!s->data) {
+      Serial.printf("No RAM for GIF (%u bytes) — need PSRAM?\n", (unsigned)s->len);
+      markSlotFailed(s);
+      return LOAD_FAILED;
+    }
+  }
+
+  while (loadingSlot == s) {
+    if (!loadChunk()) return LOAD_FAILED;
+    if (loadingSlot != s) break;  // finished
+    int delta = readButtonDelta();
+    if (delta != 0) return delta;
+  }
+  return LOAD_OK;
+}
+
+// Plays playlist[playlistIndex], stepping on in `dir` past entries that will not
+// load. A press during a slow SD load retargets right away instead of being lost.
+static bool showCurrentEntry(int dir) {
+  if (gifDecoderReady) {
+    gif.close();
+    gifDecoderReady = false;
+  }
+  gifData = nullptr;
+  gifDataLen = 0;
+
+  for (size_t attempt = 0; attempt < playlistCount;) {
+    travelDir = dir;
+    evictOutsideWindow();
+
+    const int index = (int)playlistIndex;
+    Serial.printf("Show [%d] %s (%s)\n", index, playlist[index],
+                  slotReady(findSlot(index)) ? "cached" : "loading from SD");
+
+    int rc = loadVisibleGif(index);
+    if (rc == LOAD_OK) {
+      GifSlot *s = findSlot(index);
+      gifData = s->data;
+      gifDataLen = s->len;
+      if (openGifDecoder()) return true;
+      gifData = nullptr;
+      gifDataLen = 0;
+      markSlotFailed(s);
+      rc = LOAD_FAILED;
+    }
+
+    if (rc == LOAD_FAILED) {
+      Serial.printf("Skip unloadable [%d]\n", index);
+      attempt++;
+    } else {
+      dir = rc;  // button pressed mid-load: go where the user is heading
+      attempt = 0;
+    }
+    playlistIndex = (size_t)wrapIndex(index + dir);
+  }
+
+  Serial.println("No playable GIF");
+  return false;
+}
+
+// Spends the rest of a frame's display time watching the buttons and filling the
+// cache. Returns a button delta, or 0 once the frame time is up.
+static int waitOutFrame(unsigned long frameStart, int frameMs) {
+  bool fedCache = false;
+  for (;;) {
+    int delta = readButtonDelta();
+    if (delta != 0) return delta;
+
+    long remaining = (long)frameMs - (long)(millis() - frameStart);
+    // One chunk per frame is guaranteed, so GIFs with no idle time still get
+    // their neighbours cached; further chunks only go into genuinely spare time.
+    if ((!fedCache || remaining > (long)lastChunkMs) && preloadStep()) {
+      fedCache = true;
+      continue;
+    }
+    if (remaining <= 0) return 0;
+    delay(remaining > 10 ? 10 : remaining);
+  }
 }
 
 // Returns frames played (>=0), or a negative button delta (-1 / -2 encoding):
@@ -531,26 +758,13 @@ static int playOnePass() {
   fbClear(GC9A01A_BLACK);
   int frames = 0;
   int delayMs = 0;
-  int rc = 0;
 
-  while ((rc = gif.playFrame(false, &delayMs)) > 0) {
-    unsigned long t0 = millis();
+  while (gif.playFrame(false, &delayMs) > 0) {
+    const unsigned long frameStart = millis();
     flushFramebuffer();
-    unsigned long blitMs = millis() - t0;
     frames++;
 
-    int waitMs = delayMs - (int)blitMs;
-    while (waitMs > 0) {
-      int delta = readButtonDelta();
-      if (delta != 0) {
-        return (delta > 0) ? -2 : -1;
-      }
-      int chunk = waitMs > 10 ? 10 : waitMs;
-      delay(chunk);
-      waitMs -= chunk;
-    }
-
-    int delta = readButtonDelta();
+    int delta = waitOutFrame(frameStart, delayMs);
     if (delta != 0) {
       return (delta > 0) ? -2 : -1;
     }
@@ -609,19 +823,11 @@ void setup() {
     Serial.println("Put real .gif files (GIF87a/GIF89a) in /gifs/ — not WebP/PNG renamed");
     return;
   }
-  bool loaded = false;
-  for (size_t i = 0; i < playlistCount; i++) {
-    if (loadPlaylistIndex(i)) {
-      loaded = true;
-      break;
-    }
-    Serial.printf("Failed to load [%u] %s — trying next\n", (unsigned)i, playlist[i]);
-  }
-  if (!loaded) {
+  if (!showCurrentEntry(1)) {
     splash("Bad GIF", GC9A01A_MAGENTA);
     return;
   }
-  Serial.printf("Using SD: %s (%u of %u)\n", activeGifPath,
+  Serial.printf("Using SD: %s (%u of %u)\n", playlist[playlistIndex],
                 (unsigned)(playlistIndex + 1), (unsigned)playlistCount);
 #endif
 
@@ -641,7 +847,8 @@ void loop() {
 #if GIF_SOURCE == GIF_SOURCE_SD
   if (result < 0) {
     int delta = (result == -2) ? 1 : -1;
-    if (!advancePlaylist(delta)) {
+    playlistIndex = (size_t)wrapIndex((int)playlistIndex + delta);
+    if (!showCurrentEntry(delta)) {
       splash("Bad GIF", GC9A01A_MAGENTA);
       delay(1000);
     }
