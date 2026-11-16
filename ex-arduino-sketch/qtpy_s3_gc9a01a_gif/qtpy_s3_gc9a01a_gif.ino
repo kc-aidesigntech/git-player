@@ -1,14 +1,12 @@
-/*
- * QT Py ESP32-S3 + EYESPI BFF + GC9A01A round TFT
- *
- * Larry Bank AnimatedGIF (same library as the TFT_eSPI memory tutorials).
- * GIF_SOURCE_SD:    FAT32 card in TFT slot, /gifs/your.gif
- * GIF_SOURCE_FLASH: baked-in sample_gif.h (no SD; like image2cpp / flash examples)
- */
+// QT Py ESP32-S3 + EYESPI BFF + GC9A01A round TFT
+// Larry Bank AnimatedGIF (same library as the TFT_eSPI memory tutorials).
+// GIF_SOURCE_SD:    FAT32 card in TFT slot, .gif files under gifs/  (A0=prev, A1=next)
+// GIF_SOURCE_FLASH: baked-in sample_gif.h (no SD; like image2cpp / flash examples)
 
 #include <SPI.h>
 #include <SD.h>
 #include <cstring>
+#include <cctype>
 #include <Adafruit_GFX.h>
 #include <Adafruit_GC9A01A.h>
 #include <AnimatedGIF.h>
@@ -32,17 +30,52 @@
 #define TFT_RST -1
 #define SD_CS A3
 
+#define BTN_PREV A0
+#define BTN_NEXT A1
+#define BTN_DEBOUNCE_MS 150
+
 static const uint32_t TFT_SPI_HZ = 8000000;
 static const uint32_t SD_SPI_HZ = 4000000;
-static const size_t MAX_GIF_BYTES = 512 * 1024;
+// Prefer PSRAM for GIF bytes (QT Py S3 has 2MB). Leave headroom for the FB.
+static const size_t MAX_GIF_BYTES = 1536 * 1024;
+
+static const size_t PLAYLIST_MAX = 96;
+static const size_t PLAYLIST_PATH_LEN = 96;
 
 #define BOOT_COLOR_TEST true
 
 Adafruit_GC9A01A tft(TFT_CS, TFT_DC, TFT_RST);
 AnimatedGIF gif;
-static char activeGifPath[64];
 
-// Full-screen compose buffer — fixes GIF disposal artifacts and SPI line tearing.
+static char playlist[PLAYLIST_MAX][PLAYLIST_PATH_LEN];
+static size_t playlistCount = 0;
+static size_t playlistIndex = 0;
+
+// Rolling cache: the playing GIF plus its previous and next playlist neighbours
+// are held in RAM so a button press can switch without touching the SD card.
+// Neighbours are read in the background, one chunk at a time between frames,
+// because the SD card and the display share one SPI bus.
+static const size_t CACHE_SLOTS = 3;
+// Larger chunks fill the cache faster but stall playback longer per frame.
+static const size_t LOAD_CHUNK_BYTES = 8 * 1024;
+
+struct GifSlot {
+  int index = -1;           // playlist index, -1 = free
+  uint8_t *data = nullptr;
+  size_t len = 0;           // file size
+  size_t loaded = 0;        // bytes read so far; == len once playable
+  bool failed = false;      // could not be cached; not retried while it stays in the window
+};
+
+static GifSlot slots[CACHE_SLOTS];
+static GifSlot *loadingSlot = nullptr;  // the one slot with a read in flight
+static File loadingFile;
+static int travelDir = 1;               // last switch direction; that neighbour loads first
+static unsigned long lastChunkMs = 0;   // measured cost of one background chunk
+
+static const int LOAD_OK = 0;
+static const int LOAD_FAILED = 2;       // distinct from the +1 / -1 button deltas
+
 static uint16_t *fb = nullptr;
 static const size_t FB_PIXELS =
     (size_t)GC9A01A_TFTWIDTH * (size_t)GC9A01A_TFTHEIGHT;
@@ -57,6 +90,15 @@ static int gifDrawW = 0;
 static int gifDrawH = 0;
 static int gifOffX = 0;
 static int gifOffY = 0;
+static int lastScaledY = -1;
+
+// True while the panel may still show pixels outside the current GIF rect: the
+// boot color test, splash text, or a previous GIF with a different footprint.
+static bool panelStale = true;
+
+static bool btnPrevWasDown = false;
+static bool btnNextWasDown = false;
+static unsigned long btnLastChangeMs = 0;
 
 static void busIdle() {
   digitalWrite(TFT_CS, HIGH);
@@ -71,6 +113,9 @@ static void computeGifLayout(int srcW, int srcH) {
   float scaleH = (float)GC9A01A_TFTHEIGHT / (float)srcH;
   float scale = scaleW < scaleH ? scaleW : scaleH;
 
+  const int prevDrawW = gifDrawW;
+  const int prevDrawH = gifDrawH;
+
   gifDrawW = (int)((float)srcW * scale);
   gifDrawH = (int)((float)srcH * scale);
   if (gifDrawW < 1) gifDrawW = 1;
@@ -78,6 +123,9 @@ static void computeGifLayout(int srcW, int srcH) {
 
   gifOffX = (GC9A01A_TFTWIDTH - gifDrawW) / 2;
   gifOffY = (GC9A01A_TFTHEIGHT - gifDrawH) / 2;
+
+  // A different footprint leaves the old GIF visible around the new one.
+  if (gifDrawW != prevDrawW || gifDrawH != prevDrawH) panelStale = true;
 
   Serial.printf("GIF canvas %dx%d -> %dx%d at (%d,%d) scale=%.3f\n", srcW, srcH,
                 gifDrawW, gifDrawH, gifOffX, gifOffY, scale);
@@ -92,6 +140,7 @@ static void displaySelfTest() {
 }
 
 static void splash(const char *msg, uint16_t color) {
+  panelStale = true;
   tft.fillScreen(GC9A01A_BLACK);
   tft.setTextColor(color);
   tft.setTextSize(2);
@@ -139,11 +188,29 @@ static void fbClearFrameRect(GIFDRAW *pDraw, uint16_t bgColor) {
   }
 }
 
+static void fbCopyRow(int fromY, int toY) {
+  if (!fb || fromY < 0 || toY < 0 || fromY >= GC9A01A_TFTHEIGHT || toY >= GC9A01A_TFTHEIGHT) {
+    return;
+  }
+  memcpy(&fb[toY * GC9A01A_TFTWIDTH], &fb[fromY * GC9A01A_TFTWIDTH],
+         GC9A01A_TFTWIDTH * sizeof(uint16_t));
+}
+
 static void flushFramebuffer() {
   if (!fb) return;
   tft.startWrite();
-  tft.setAddrWindow(0, 0, GC9A01A_TFTWIDTH, GC9A01A_TFTHEIGHT);
-  tft.writePixels(fb, FB_PIXELS, false, false);
+  if (panelStale) {
+    // The framebuffer is black outside the GIF rect, so one full-screen sweep
+    // blanks the leftovers and draws the new frame together, with no black flash.
+    tft.setAddrWindow(0, 0, GC9A01A_TFTWIDTH, GC9A01A_TFTHEIGHT);
+    tft.writePixels(fb, FB_PIXELS, false, false);
+    panelStale = false;
+  } else {
+    for (int y = gifOffY; y < gifOffY + gifDrawH; y++) {
+      tft.setAddrWindow(gifOffX, y, gifDrawW, 1);
+      tft.writePixels(&fb[y * GC9A01A_TFTWIDTH + gifOffX], gifDrawW, false, false);
+    }
+  }
   tft.endWrite();
 }
 
@@ -167,6 +234,7 @@ static void GIFDraw(GIFDRAW *pDraw) {
   uint16_t *pal = (uint16_t *)pDraw->pPalette;
 
   if (pDraw->y == 0) {
+    lastScaledY = -1;
     if (pDraw->ucDisposalMethod == 2) {
       fbClearFrameRect(pDraw, pal[pDraw->ucBackground]);
     }
@@ -184,13 +252,30 @@ static void GIFDraw(GIFDRAW *pDraw) {
   int srcRunW = pDraw->iWidth;
   if (srcRunW <= 0) return;
 
-  int destY = gifOffY + ((srcY * gifDrawH) + (gifSrcH / 2)) / gifSrcH;
-  int destX0 = gifOffX + ((srcX * gifDrawW) + (gifSrcW / 2)) / gifSrcW;
+  int destY = gifOffY + (srcY * gifDrawH) / gifSrcH;
+  int destX0 = gifOffX + (srcX * gifDrawW) / gifSrcW;
   int destW = (srcRunW * gifDrawW) / gifSrcW;
   if (destW < 1) destW = 1;
 
+  if (lastScaledY >= 0 && destY > lastScaledY + 1) {
+    for (int y = lastScaledY + 1; y < destY; y++) {
+      fbCopyRow(lastScaledY, y);
+    }
+  }
+
   drawScaledRun(destX0, destY, destW, pDraw->pPixels, pal, srcRunW,
                 pDraw->ucHasTransparency, pDraw->ucTransparent);
+  lastScaledY = destY;
+
+  if (pDraw->y == pDraw->iHeight - 1 && lastScaledY >= 0) {
+    // Stop at this frame's own bottom edge; partial frames must not smear their
+    // last row down over the rest of the canvas.
+    const int bottom =
+        gifOffY + ((pDraw->iY + pDraw->iHeight) * gifDrawH) / gifSrcH - 1;
+    for (int y = lastScaledY + 1; y <= bottom; y++) {
+      fbCopyRow(lastScaledY, y);
+    }
+  }
 }
 
 static bool mountSD() {
@@ -205,7 +290,13 @@ static bool mountSD() {
   return false;
 }
 
+static const char *baseName(const char *path) {
+  const char *slash = strrchr(path, '/');
+  return slash ? slash + 1 : path;
+}
+
 static bool endsWithGif(const char *name) {
+  name = baseName(name);
   size_t n = strlen(name);
   if (n < 4) return false;
   const char *ext = name + n - 4;
@@ -214,97 +305,165 @@ static bool endsWithGif(const char *name) {
 }
 
 static bool isMacJunk(const char *name) {
+  name = baseName(name);
   return name[0] == '.' || (name[0] == '_' && name[1] == '.');
 }
 
-static bool scanDirForGif(const char *dirPath, char *out, size_t outLen) {
+// True GIF starts with GIF87a or GIF89a — not WebP/PNG renamed to .gif.
+static bool fileLooksLikeGif(const char *path, size_t *outSize) {
+  File f = SD.open(path);
+  if (!f) return false;
+  size_t sz = f.size();
+  char magic[6] = {0};
+  int n = f.read((uint8_t *)magic, 6);
+  f.close();
+  if (outSize) *outSize = sz;
+  if (n < 6) return false;
+  return (memcmp(magic, "GIF87a", 6) == 0 || memcmp(magic, "GIF89a", 6) == 0);
+}
+
+// Natural sort: "2 - x.gif" before "10 - y.gif" (numeric runs compared as numbers).
+static int natcasecmp(const char *a, const char *b) {
+  a = baseName(a);
+  b = baseName(b);
+  while (*a && *b) {
+    if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
+      while (*a == '0') a++;
+      while (*b == '0') b++;
+      const char *sa = a;
+      const char *sb = b;
+      while (isdigit((unsigned char)*a)) a++;
+      while (isdigit((unsigned char)*b)) b++;
+      size_t la = (size_t)(a - sa);
+      size_t lb = (size_t)(b - sb);
+      if (la != lb) return (la < lb) ? -1 : 1;
+      int cmp = strncmp(sa, sb, la);
+      if (cmp != 0) return cmp;
+    } else {
+      int ca = tolower((unsigned char)*a++);
+      int cb = tolower((unsigned char)*b++);
+      if (ca != cb) return (ca < cb) ? -1 : 1;
+    }
+  }
+  if (*a) return 1;
+  if (*b) return -1;
+  return 0;
+}
+
+static void sortPlaylist() {
+  for (size_t i = 0; i + 1 < playlistCount; i++) {
+    for (size_t j = i + 1; j < playlistCount; j++) {
+      if (natcasecmp(playlist[i], playlist[j]) > 0) {
+        char tmp[PLAYLIST_PATH_LEN];
+        strncpy(tmp, playlist[i], PLAYLIST_PATH_LEN - 1);
+        tmp[PLAYLIST_PATH_LEN - 1] = '\0';
+        strncpy(playlist[i], playlist[j], PLAYLIST_PATH_LEN - 1);
+        playlist[i][PLAYLIST_PATH_LEN - 1] = '\0';
+        strncpy(playlist[j], tmp, PLAYLIST_PATH_LEN - 1);
+        playlist[j][PLAYLIST_PATH_LEN - 1] = '\0';
+      }
+    }
+  }
+}
+
+static void appendPlaylistEntry(const char *dirPath, const char *name) {
+  if (playlistCount >= PLAYLIST_MAX) return;
+  name = baseName(name);
+  char *out = playlist[playlistCount];
+  if (strcmp(dirPath, "/") == 0) {
+    snprintf(out, PLAYLIST_PATH_LEN, "/%s", name);
+  } else {
+    snprintf(out, PLAYLIST_PATH_LEN, "%s/%s", dirPath, name);
+  }
+  size_t sz = 0;
+  if (!fileLooksLikeGif(out, &sz)) {
+    Serial.printf("Skip (not a real GIF): %s\n", out);
+    return;
+  }
+  if (sz == 0 || sz > MAX_GIF_BYTES) {
+    Serial.printf("Skip (too large %u KB, max %u KB): %s\n", (unsigned)(sz / 1024),
+                  (unsigned)(MAX_GIF_BYTES / 1024), out);
+    return;
+  }
+  playlistCount++;
+}
+
+static void scanDirIntoPlaylist(const char *dirPath) {
   File dir = SD.open(dirPath);
   if (!dir || !dir.isDirectory()) {
+    Serial.printf("Cannot open dir: %s\n", dirPath);
     if (dir) dir.close();
-    return false;
+    return;
   }
-  while (true) {
+  while (playlistCount < PLAYLIST_MAX) {
     File entry = dir.openNextFile();
     if (!entry) break;
     const char *name = entry.name();
-    if (!isMacJunk(name) && !entry.isDirectory() && endsWithGif(name)) {
-      if (strcmp(dirPath, "/") == 0) {
-        snprintf(out, outLen, "/%s", name);
-      } else {
-        snprintf(out, outLen, "%s/%s", dirPath, name);
-      }
-      entry.close();
-      dir.close();
-      return true;
+    bool isDir = entry.isDirectory();
+    Serial.printf("  entry: %s%s\n", name, isDir ? "/" : "");
+    if (!isMacJunk(name) && !isDir && endsWithGif(name)) {
+      appendPlaylistEntry(dirPath, name);
     }
     entry.close();
   }
   dir.close();
-  return false;
 }
 
-static bool findGifOnCard(char *out, size_t outLen) {
-  static const char *candidates[] = {"/gifs/sample.gif", "/sample.gif"};
-  for (const char *p : candidates) {
-    if (SD.exists(p)) {
-      strncpy(out, p, outLen - 1);
-      out[outLen - 1] = '\0';
-      return true;
-    }
+static bool buildPlaylist() {
+  playlistCount = 0;
+  playlistIndex = 0;
+  Serial.println("Scanning /gifs ...");
+  scanDirIntoPlaylist("/gifs");
+  if (playlistCount == 0) {
+    Serial.println("Scanning / ...");
+    scanDirIntoPlaylist("/");
   }
-  if (scanDirForGif("/gifs", out, outLen)) return true;
-  if (scanDirForGif("/", out, outLen)) return true;
-  return false;
+  sortPlaylist();
+
+  Serial.printf("Playlist (%u):\n", (unsigned)playlistCount);
+  for (size_t i = 0; i < playlistCount; i++) {
+    Serial.printf("  [%u] %s\n", (unsigned)i, playlist[i]);
+  }
+  return playlistCount > 0;
 }
 
-static void freeGifRam() {
-  if (gifData) {
-    free(gifData);
-    gifData = nullptr;
-  }
-  gifDataLen = 0;
-  if (gifDecoderReady) {
-    gif.close();
-    gifDecoderReady = false;
-  }
+static void initButtons() {
+  pinMode(BTN_PREV, INPUT_PULLUP);
+  pinMode(BTN_NEXT, INPUT_PULLUP);
+  btnPrevWasDown = false;
+  btnNextWasDown = false;
+  btnLastChangeMs = millis();
 }
 
-static bool loadGifIntoRam(const char *path) {
-  freeGifRam();
-  busIdle();
+// Returns -1 (prev / A0), +1 (next / A1), or 0. Edge-triggered with debounce.
+static int readButtonDelta() {
+  unsigned long now = millis();
+  if ((now - btnLastChangeMs) < BTN_DEBOUNCE_MS) return 0;
 
-  File f = SD.open(path);
-  if (!f) {
-    Serial.printf("SD.open failed: %s\n", path);
-    return false;
+  bool prevDown = digitalRead(BTN_PREV) == LOW;
+  bool nextDown = digitalRead(BTN_NEXT) == LOW;
+
+  int delta = 0;
+  if (nextDown && !btnNextWasDown) {
+    delta = 1;
+    btnLastChangeMs = now;
+  } else if (prevDown && !btnPrevWasDown) {
+    delta = -1;
+    btnLastChangeMs = now;
   }
 
-  gifDataLen = f.size();
-  if (gifDataLen == 0 || gifDataLen > MAX_GIF_BYTES) {
-    Serial.printf("GIF size bad: %u\n", (unsigned)gifDataLen);
-    f.close();
-    return false;
-  }
+  btnPrevWasDown = prevDown;
+  btnNextWasDown = nextDown;
+  return delta;
+}
 
-  gifData = (uint8_t *)malloc(gifDataLen);
-  if (!gifData) {
-    Serial.println("malloc failed for GIF");
-    f.close();
-    return false;
-  }
-
-  size_t got = f.read(gifData, gifDataLen);
-  f.close();
-  busIdle();
-
-  if (got != gifDataLen) {
-    Serial.printf("Short read %u / %u\n", (unsigned)got, (unsigned)gifDataLen);
-    freeGifRam();
-    return false;
-  }
-
-  Serial.printf("Loaded %s into RAM (%u bytes)\n", path, (unsigned)gifDataLen);
-  return true;
+static uint8_t *allocPsram(size_t nbytes) {
+#if defined(ESP32)
+  return (uint8_t *)heap_caps_malloc(nbytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+  (void)nbytes;
+  return nullptr;
+#endif
 }
 
 static bool openGifDecoder() {
@@ -336,12 +495,65 @@ static bool openGifDecoder() {
   return true;
 }
 
+static bool loadPlaylistIndex(size_t index) {
+  if (playlistCount == 0) return false;
+  playlistIndex = index % playlistCount;
+  setActiveFromPlaylist();
+  if (!loadGifIntoRam(activeGifPath)) return false;
+  return openGifDecoder();
+}
+
+static bool advancePlaylist(int delta) {
+  if (playlistCount == 0) return false;
+  const size_t start = playlistIndex;
+
+  // Try every playlist entry in the button direction; skip unloadable files.
+  for (size_t attempt = 0; attempt < playlistCount; attempt++) {
+    int next = (int)playlistIndex + delta;
+    while (next < 0) next += (int)playlistCount;
+    next %= (int)playlistCount;
+
+    Serial.printf("Switch GIF %d -> %d (%s)\n", (int)playlistIndex, next, playlist[next]);
+    if (loadPlaylistIndex((size_t)next)) return true;
+
+    Serial.printf("Skip unloadable [%d]\n", next);
+    playlistIndex = (size_t)next;  // continue from failed slot
+  }
+
+  Serial.println("No other playable GIF — restoring previous");
+  return loadPlaylistIndex(start);
+}
+
+// Returns frames played (>=0), or a negative button delta (-1 / -2 encoding):
+//   play interrupted by prev => return -1
+//   play interrupted by next => return -2
 static int playOnePass() {
   fbClear(GC9A01A_BLACK);
   int frames = 0;
-  while (gif.playFrame(true, nullptr)) {
+  int delayMs = 0;
+  int rc = 0;
+
+  while ((rc = gif.playFrame(false, &delayMs)) > 0) {
+    unsigned long t0 = millis();
     flushFramebuffer();
+    unsigned long blitMs = millis() - t0;
     frames++;
+
+    int waitMs = delayMs - (int)blitMs;
+    while (waitMs > 0) {
+      int delta = readButtonDelta();
+      if (delta != 0) {
+        return (delta > 0) ? -2 : -1;
+      }
+      int chunk = waitMs > 10 ? 10 : waitMs;
+      delay(chunk);
+      waitMs -= chunk;
+    }
+
+    int delta = readButtonDelta();
+    if (delta != 0) {
+      return (delta > 0) ? -2 : -1;
+    }
   }
   return frames;
 }
@@ -354,6 +566,7 @@ void setup() {
   pinMode(TFT_CS, OUTPUT);
   pinMode(SD_CS, OUTPUT);
   busIdle();
+  initButtons();
 
 #if defined(ARDUINO_ADAFRUIT_QTPY_ESP32S3) || defined(ARDUINO_ADAFRUIT_QTPY_ESP32S3_NOPSRAM)
   SPI.begin(SCK, MISO, MOSI);
@@ -382,30 +595,38 @@ void setup() {
   gifDataLen = sample_gif_len;
   Serial.printf("Using embedded GIF (%u bytes, ~5 frames in bundled sample)\n",
                 (unsigned)gifDataLen);
+  if (!openGifDecoder()) {
+    splash("Bad GIF", GC9A01A_MAGENTA);
+    return;
+  }
 #else
   if (!mountSD()) {
     splash("SD?", GC9A01A_RED);
     while (!mountSD()) delay(1500);
   }
-  if (!findGifOnCard(activeGifPath, sizeof(activeGifPath))) {
+  if (!buildPlaylist()) {
     splash("No GIF", GC9A01A_YELLOW);
-    Serial.println("Put a .gif in /gifs/ on the FAT32 card");
+    Serial.println("Put real .gif files (GIF87a/GIF89a) in /gifs/ — not WebP/PNG renamed");
     return;
   }
-  if (!loadGifIntoRam(activeGifPath)) {
+  bool loaded = false;
+  for (size_t i = 0; i < playlistCount; i++) {
+    if (loadPlaylistIndex(i)) {
+      loaded = true;
+      break;
+    }
+    Serial.printf("Failed to load [%u] %s — trying next\n", (unsigned)i, playlist[i]);
+  }
+  if (!loaded) {
     splash("Bad GIF", GC9A01A_MAGENTA);
     return;
   }
-  Serial.printf("Using SD: %s\n", activeGifPath);
+  Serial.printf("Using SD: %s (%u of %u)\n", activeGifPath,
+                (unsigned)(playlistIndex + 1), (unsigned)playlistCount);
 #endif
 
-  if (!openGifDecoder()) {
-    splash("Bad GIF", GC9A01A_MAGENTA);
-    return;
-  }
-
-  Serial.printf("Canvas %dx%d, loop meta=%d — use a longer 240x240 GIF for a real animation\n",
-                gif.getCanvasWidth(), gif.getCanvasHeight(), gif.getLoopCount());
+  Serial.printf("Canvas %dx%d, loop meta=%d\n", gif.getCanvasWidth(),
+                gif.getCanvasHeight(), gif.getLoopCount());
 }
 
 void loop() {
@@ -415,8 +636,23 @@ void loop() {
     return;
   }
 
-  int frames = playOnePass();
-  Serial.printf("Played %d frames\n", frames);
+  int result = playOnePass();
 
-  gif.reset();
+#if GIF_SOURCE == GIF_SOURCE_SD
+  if (result < 0) {
+    int delta = (result == -2) ? 1 : -1;
+    if (!advancePlaylist(delta)) {
+      splash("Bad GIF", GC9A01A_MAGENTA);
+      delay(1000);
+    }
+    return;
+  }
+#endif
+
+  Serial.printf("Played %d frames\n", result);
+
+  // reset() can leave disposal state dirty; clean reopen avoids the black crawl.
+  gif.close();
+  gifDecoderReady = false;
+  openGifDecoder();
 }
