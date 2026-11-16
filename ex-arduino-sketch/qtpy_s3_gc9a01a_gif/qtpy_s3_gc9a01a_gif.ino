@@ -32,10 +32,14 @@
 
 #define BTN_PREV A0
 #define BTN_NEXT A1
-#define BTN_DEBOUNCE_MS 150
+// A level must hold this long to count, which filters contact bounce.
+#define BTN_STABLE_MS 12
 
 static const uint32_t TFT_SPI_HZ = 8000000;
-static const uint32_t SD_SPI_HZ = 4000000;
+// SD clocks to try, fastest first. mountSD() keeps the first one at which the
+// card both mounts and reads back cleanly (the driver CRC-checks every block).
+static const uint32_t SD_SPI_SPEEDS_HZ[] = {20000000, 10000000, 4000000};
+static const size_t SD_READ_TEST_BYTES = 128 * 1024;
 // Prefer PSRAM for GIF bytes (QT Py S3 has 2MB). Leave headroom for the FB.
 static const size_t MAX_GIF_BYTES = 1536 * 1024;
 
@@ -50,14 +54,19 @@ AnimatedGIF gif;
 static char playlist[PLAYLIST_MAX][PLAYLIST_PATH_LEN];
 static size_t playlistCount = 0;
 static size_t playlistIndex = 0;
+static size_t skippedTooWide = 0;  // files left out because the decoder cannot open them
 
 // Rolling cache: the playing GIF plus its previous and next playlist neighbours
 // are held in RAM so a button press can switch without touching the SD card.
 // Neighbours are read in the background, one chunk at a time between frames,
 // because the SD card and the display share one SPI bus.
 static const size_t CACHE_SLOTS = 3;
-// Larger chunks fill the cache faster but stall playback longer per frame.
-static const size_t LOAD_CHUNK_BYTES = 8 * 1024;
+// SD bytes read per step (about 7 ms on the bus at 20 MHz, 35 ms at 4 MHz).
+static const size_t LOAD_CHUNK_BYTES = 16 * 1024;
+// Time each frame may give to background loading even when the frame has no
+// idle time left. Higher fills the cache sooner but slows playback until it is
+// full. At least one chunk per frame is always read.
+static const unsigned long PRELOAD_MS_PER_FRAME = 25;
 
 struct GifSlot {
   int index = -1;           // playlist index, -1 = free
@@ -96,13 +105,40 @@ static int lastScaledY = -1;
 // boot color test, splash text, or a previous GIF with a different footprint.
 static bool panelStale = true;
 
-static bool btnPrevWasDown = false;
-static bool btnNextWasDown = false;
-static unsigned long btnLastChangeMs = 0;
+// Buttons are sampled from inside the decode and blit loops as well as between
+// frames, so a tap shorter than one frame (150 ms and up) is not missed.
+struct Button {
+  uint8_t pin = 0;
+  bool raw = false;              // level at the last sample (true = down)
+  bool stable = false;           // debounced level
+  unsigned long rawSinceMs = 0;  // when `raw` last changed
+  uint8_t presses = 0;           // debounced presses not yet acted on
+};
+
+static Button btnPrev;
+static Button btnNext;
 
 static void busIdle() {
   digitalWrite(TFT_CS, HIGH);
   digitalWrite(SD_CS, HIGH);
+}
+
+static void sampleButton(Button &b, unsigned long now) {
+  const bool raw = digitalRead(b.pin) == LOW;
+  if (raw != b.raw) {
+    b.raw = raw;
+    b.rawSinceMs = now;
+  }
+  if (b.raw == b.stable || (now - b.rawSinceMs) < BTN_STABLE_MS) return;
+  b.stable = b.raw;
+  if (b.stable && b.presses < 255) b.presses++;
+}
+
+// Two pin reads; cheap enough to call once per decoded or blitted row.
+static void sampleButtons() {
+  const unsigned long now = millis();
+  sampleButton(btnPrev, now);
+  sampleButton(btnNext, now);
 }
 
 static void computeGifLayout(int srcW, int srcH) {
@@ -202,13 +238,20 @@ static void flushFramebuffer() {
   if (panelStale) {
     // The framebuffer is black outside the GIF rect, so one full-screen sweep
     // blanks the leftovers and draws the new frame together, with no black flash.
-    tft.setAddrWindow(0, 0, GC9A01A_TFTWIDTH, GC9A01A_TFTHEIGHT);
-    tft.writePixels(fb, FB_PIXELS, false, false);
+    // Sent in bands only so the buttons can be sampled along the way.
+    const int bandRows = 16;
+    for (int y = 0; y < GC9A01A_TFTHEIGHT; y += bandRows) {
+      tft.setAddrWindow(0, y, GC9A01A_TFTWIDTH, bandRows);
+      tft.writePixels(&fb[y * GC9A01A_TFTWIDTH], (uint32_t)GC9A01A_TFTWIDTH * bandRows, false,
+                      false);
+      sampleButtons();
+    }
     panelStale = false;
   } else {
     for (int y = gifOffY; y < gifOffY + gifDrawH; y++) {
       tft.setAddrWindow(gifOffX, y, gifDrawW, 1);
       tft.writePixels(&fb[y * GC9A01A_TFTWIDTH + gifOffX], gifDrawW, false, false);
+      sampleButtons();
     }
   }
   tft.endWrite();
@@ -230,6 +273,7 @@ static void drawScaledRun(int destX, int destY, int destW, uint8_t *s, uint16_t 
 
 static void GIFDraw(GIFDRAW *pDraw) {
   if (gifSrcW <= 0 || gifSrcH <= 0 || !fb) return;
+  sampleButtons();
 
   uint16_t *pal = (uint16_t *)pDraw->pPalette;
 
@@ -278,14 +322,56 @@ static void GIFDraw(GIFDRAW *pDraw) {
   }
 }
 
+// Reads the start of the first file on the card to prove the bus is clean at the
+// current clock. A card with nothing to read passes; the playlist scan reports it.
+static bool sdReadsCleanly() {
+  static uint8_t buf[2048];
+  const char *dirs[] = {"/gifs", "/"};
+  for (const char *dirPath : dirs) {
+    File dir = SD.open(dirPath);
+    if (!dir || !dir.isDirectory()) {
+      if (dir) dir.close();
+      continue;
+    }
+    for (File entry = dir.openNextFile(); entry; entry = dir.openNextFile()) {
+      if (entry.isDirectory() || entry.size() == 0) {
+        entry.close();
+        continue;
+      }
+      size_t want = entry.size();
+      if (want > SD_READ_TEST_BYTES) want = SD_READ_TEST_BYTES;
+      size_t got = 0;
+      while (got < want) {
+        size_t step = want - got;
+        if (step > sizeof(buf)) step = sizeof(buf);
+        size_t n = entry.read(buf, step);
+        if (n == 0) break;
+        got += n;
+      }
+      entry.close();
+      dir.close();
+      busIdle();
+      return got == want;
+    }
+    dir.close();
+  }
+  return true;
+}
+
 static bool mountSD() {
-  busIdle();
-  SD.end();
-  delay(20);
-  if (SD.begin(SD_CS, SPI, SD_SPI_HZ)) {
-    Serial.printf("SD ok, type=%u\n", SD.cardType());
+  for (uint32_t hz : SD_SPI_SPEEDS_HZ) {
+    busIdle();
+    SD.end();
+    delay(20);
+    if (!SD.begin(SD_CS, SPI, hz)) continue;
+    if (!sdReadsCleanly()) {
+      Serial.printf("SD read errors at %u MHz, trying slower\n", (unsigned)(hz / 1000000));
+      continue;
+    }
+    Serial.printf("SD ok, type=%u, %u MHz\n", SD.cardType(), (unsigned)(hz / 1000000));
     return true;
   }
+  SD.end();
   Serial.println("SD.begin failed");
   return false;
 }
@@ -309,17 +395,19 @@ static bool isMacJunk(const char *name) {
   return name[0] == '.' || (name[0] == '_' && name[1] == '.');
 }
 
-// True GIF starts with GIF87a or GIF89a — not WebP/PNG renamed to .gif.
-static bool fileLooksLikeGif(const char *path, size_t *outSize) {
+// True GIF starts with GIF87a or GIF89a — not WebP/PNG renamed to .gif. Also
+// reports the file size and canvas width from the header.
+static bool fileLooksLikeGif(const char *path, size_t *outSize, int *outCanvasW) {
   File f = SD.open(path);
   if (!f) return false;
   size_t sz = f.size();
-  char magic[6] = {0};
-  int n = f.read((uint8_t *)magic, 6);
+  uint8_t header[10] = {0};
+  size_t n = f.read(header, sizeof(header));
   f.close();
-  if (outSize) *outSize = sz;
-  if (n < 6) return false;
-  return (memcmp(magic, "GIF87a", 6) == 0 || memcmp(magic, "GIF89a", 6) == 0);
+  *outSize = sz;
+  *outCanvasW = header[6] | (header[7] << 8);
+  if (n < sizeof(header)) return false;
+  return (memcmp(header, "GIF87a", 6) == 0 || memcmp(header, "GIF89a", 6) == 0);
 }
 
 // Natural sort: "2 - x.gif" before "10 - y.gif" (numeric runs compared as numbers).
@@ -376,13 +464,21 @@ static void appendPlaylistEntry(const char *dirPath, const char *name) {
     snprintf(out, PLAYLIST_PATH_LEN, "%s/%s", dirPath, name);
   }
   size_t sz = 0;
-  if (!fileLooksLikeGif(out, &sz)) {
+  int canvasW = 0;
+  if (!fileLooksLikeGif(out, &sz, &canvasW)) {
     Serial.printf("Skip (not a real GIF): %s\n", out);
     return;
   }
   if (sz == 0 || sz > MAX_GIF_BYTES) {
     Serial.printf("Skip (too large %u KB, max %u KB): %s\n", (unsigned)(sz / 1024),
                   (unsigned)(MAX_GIF_BYTES / 1024), out);
+    return;
+  }
+  // AnimatedGIF refuses wider canvases. Catching that here costs 10 bytes of SD
+  // reading; finding out at play time costs the whole file.
+  if (canvasW < 1 || canvasW > MAX_WIDTH) {
+    Serial.printf("Skip (%d px wide, decoder max %d — resize it): %s\n", canvasW, MAX_WIDTH, out);
+    skippedTooWide++;
     return;
   }
   playlistCount++;
@@ -412,6 +508,7 @@ static void scanDirIntoPlaylist(const char *dirPath) {
 static bool buildPlaylist() {
   playlistCount = 0;
   playlistIndex = 0;
+  skippedTooWide = 0;
   Serial.println("Scanning /gifs ...");
   scanDirIntoPlaylist("/gifs");
   if (playlistCount == 0) {
@@ -424,37 +521,33 @@ static bool buildPlaylist() {
   for (size_t i = 0; i < playlistCount; i++) {
     Serial.printf("  [%u] %s\n", (unsigned)i, playlist[i]);
   }
+  if (skippedTooWide > 0) {
+    Serial.printf("%u GIF(s) left out: wider than %d px. Resize them to 240 px to play them.\n",
+                  (unsigned)skippedTooWide, MAX_WIDTH);
+  }
   return playlistCount > 0;
 }
 
 static void initButtons() {
+  btnPrev.pin = BTN_PREV;
+  btnNext.pin = BTN_NEXT;
   pinMode(BTN_PREV, INPUT_PULLUP);
   pinMode(BTN_NEXT, INPUT_PULLUP);
-  btnPrevWasDown = false;
-  btnNextWasDown = false;
-  btnLastChangeMs = millis();
 }
 
-// Returns -1 (prev / A0), +1 (next / A1), or 0. Edge-triggered with debounce.
+// Returns -1 (prev / A0), +1 (next / A1), or 0. One result per debounced press;
+// presses made while the player was busy are queued, not lost.
 static int readButtonDelta() {
-  unsigned long now = millis();
-  if ((now - btnLastChangeMs) < BTN_DEBOUNCE_MS) return 0;
-
-  bool prevDown = digitalRead(BTN_PREV) == LOW;
-  bool nextDown = digitalRead(BTN_NEXT) == LOW;
-
-  int delta = 0;
-  if (nextDown && !btnNextWasDown) {
-    delta = 1;
-    btnLastChangeMs = now;
-  } else if (prevDown && !btnPrevWasDown) {
-    delta = -1;
-    btnLastChangeMs = now;
+  sampleButtons();
+  if (btnNext.presses > 0) {
+    btnNext.presses--;
+    return 1;
   }
-
-  btnPrevWasDown = prevDown;
-  btnNextWasDown = nextDown;
-  return delta;
+  if (btnPrev.presses > 0) {
+    btnPrev.presses--;
+    return -1;
+  }
+  return 0;
 }
 
 static uint8_t *allocPsram(size_t nbytes) {
@@ -734,17 +827,21 @@ static bool showCurrentEntry(int dir) {
 // Spends the rest of a frame's display time watching the buttons and filling the
 // cache. Returns a button delta, or 0 once the frame time is up.
 static int waitOutFrame(unsigned long frameStart, int frameMs) {
-  bool fedCache = false;
+  unsigned long preloadMs = 0;
   for (;;) {
     int delta = readButtonDelta();
     if (delta != 0) return delta;
 
     long remaining = (long)frameMs - (long)(millis() - frameStart);
-    // One chunk per frame is guaranteed, so GIFs with no idle time still get
-    // their neighbours cached; further chunks only go into genuinely spare time.
-    if ((!fedCache || remaining > (long)lastChunkMs) && preloadStep()) {
-      fedCache = true;
-      continue;
+    // Spare frame time always goes to the cache. Frames with none still give it
+    // a small budget, so GIFs that never idle get their neighbours loaded too.
+    if (preloadMs < PRELOAD_MS_PER_FRAME || remaining > (long)lastChunkMs) {
+      const unsigned long t0 = millis();
+      if (preloadStep()) {
+        const unsigned long spent = millis() - t0;
+        preloadMs += spent > 0 ? spent : 1;  // always advances, so the budget ends
+        continue;
+      }
     }
     if (remaining <= 0) return 0;
     delay(remaining > 10 ? 10 : remaining);
@@ -759,15 +856,25 @@ static int playOnePass() {
   int frames = 0;
   int delayMs = 0;
 
-  while (gif.playFrame(false, &delayMs) > 0) {
-    const unsigned long frameStart = millis();
-    flushFramebuffer();
-    frames++;
+  for (;;) {
+    // 1 = frame decoded, more follow; 0 = that was the last one (still decoded
+    // unless the file simply ended); negative = error.
+    const int rc = gif.playFrame(false, &delayMs);
+    if (rc < 0 || (rc == 0 && gif.getLastError() != GIF_SUCCESS)) break;
 
-    int delta = waitOutFrame(frameStart, delayMs);
+    // A press seen while this frame was decoding: switch now rather than spend
+    // time drawing a frame that is about to be replaced.
+    int delta = readButtonDelta();
+    if (delta == 0) {
+      const unsigned long frameStart = millis();
+      flushFramebuffer();
+      frames++;
+      delta = waitOutFrame(frameStart, delayMs);
+    }
     if (delta != 0) {
       return (delta > 0) ? -2 : -1;
     }
+    if (rc == 0) break;
   }
   return frames;
 }
